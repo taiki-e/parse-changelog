@@ -235,6 +235,7 @@ use std::sync::OnceLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use simd_routines::byte::{FindIter, Finder};
 
 pub use self::error::Error;
 use self::error::Result;
@@ -487,10 +488,21 @@ impl Parser {
 pub struct ParseIter<'a, 'r> {
     version_format: &'r Regex,
     prefix_format: &'r Regex,
-    lines: Lines<'a>,
+    finder: FindIter<'a, 'static>,
+    text: &'a str,
+    prev_line_start: usize,
+    line_start: usize,
     /// The heading level of release sections. 1-6
     level: Option<u8>,
 }
+
+// TODO: Currently this uses DoubleHigh, but removing = or - allows us to use Low,
+// and removing < allows us to use HighAdd.
+static FINDER: Finder =
+    match Finder::new(&[b'\n', b'<', b'#', b'=', b'-', /*b'['*,*/ b'`', b'~']) {
+        Ok(finder) => finder,
+        Err(_) => unreachable!(),
+    };
 
 fn default_prefix_format() -> &'static Regex {
     static DEFAULT_PREFIX_FORMAT: OnceLock<Regex> = OnceLock::new();
@@ -517,7 +529,10 @@ impl<'a, 'r> ParseIter<'a, 'r> {
         Self {
             version_format: version_format.unwrap_or_else(|| default_version_format()),
             prefix_format: prefix_format.unwrap_or_else(|| default_prefix_format()),
-            lines: Lines::new(text),
+            finder: std::dbg!(&FINDER).find_iter(text.as_bytes()),
+            text,
+            prev_line_start: 0,
+            line_start: 0,
             level: None,
         }
     }
@@ -531,7 +546,7 @@ impl<'a, 'r> ParseIter<'a, 'r> {
         assert!(!cur_release.version.is_empty());
         if release_note_start < line_start {
             // Remove trailing newlines.
-            cur_release.notes = self.lines.text[release_note_start..line_start - 1].trim_end();
+            cur_release.notes = self.text[release_note_start..line_start - 1].trim_end();
         }
         cur_release
     }
@@ -541,6 +556,368 @@ impl<'a> Iterator for ParseIter<'a, '_> {
     type Item = Release<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // If `true`, we are in a code block (``` or ~~~).
+        let mut on_code_block: Option<&[u8]> = None;
+        // If `true`, we are in a comment (`<!--` and `-->`).
+        let mut on_comment = false;
+        // If `true`, we are in an inline comment (`... <!--`).
+        let mut is_inline_comment = false;
+        let mut release_note_start = None;
+        let mut cur_release = Release { version: "", title: "", notes: "" };
+        'outer: while let Some(next) = self.finder.next() {
+            let next_structural = self.text.as_bytes()[next];
+            if next_structural == b'\n' {
+                // no structural character in this line, continue
+                self.prev_line_start = self.line_start;
+                self.line_start = next + 1;
+                continue 'outer;
+            }
+            let line_and_rest = trim_start_bytes(&self.text.as_bytes()[self.line_start..]);
+            if line_and_rest.first() == Some(&next_structural) {
+                let mut heading = None;
+                match next_structural {
+                    b'#' => 'block: {
+                        if on_code_block.is_some() || on_comment && !is_inline_comment {
+                            break 'block;
+                        }
+                        // possible atx heading
+                        let mut level = 1;
+                        while level < 7 && line_and_rest.get(level) == Some(&b'#') {
+                            level += 1;
+                        }
+                        // drop # from finder
+                        for _ in 1..level {
+                            let tmp = self.finder.next();
+                            debug_assert_eq!(self.text.as_bytes()[tmp.unwrap()], b'#');
+                        }
+                        // https://pandoc.org/try/?params=%7B%22text%22%3A%22%23%23%23%23%23%23%5Cn%3D%3D%3D%5Cn%5Cn%23%23%23%23%23%23%23%5Cn%3D%3D%3D%5Cn%5Cn%23%23%23%23%23%23+%5Cn%3D%3D%3D%5Cn%5Cn%23%23%23%23%23%23%5Ct%5Cn%3D%3D%3D%5Cn%5Cn%23%23%23%23%23%23+a%5Cn%3D%3D%3D%5Cn%5Cn%23%23%23%23%23%23%5Cta%5Cn%3D%3D%3D%5Cn%5Cn%23%23%23%23%23%23+b%5Cn%5Cn%22%2C%22to%22%3A%22html5%22%2C%22from%22%3A%22commonmark%22%2C%22standalone%22%3Afalse%2C%22embed-resources%22%3Afalse%2C%22table-of-contents%22%3Afalse%2C%22number-sections%22%3Afalse%2C%22citeproc%22%3Afalse%2C%22html-math-method%22%3A%22plain%22%2C%22wrap%22%3A%22auto%22%2C%22highlight-style%22%3Anull%2C%22files%22%3A%7B%7D%2C%22template%22%3Anull%7D
+                        if !line_and_rest.get(level).is_none_or(|&b| matches!(b, b' ' | b'\t')) {
+                            break 'block;
+                        }
+                        // find line end
+                        let mut trim_trailing_sharp = false;
+                        let line = loop {
+                            if let Some(next) = self.finder.next() {
+                                match self.text.as_bytes()[next] {
+                                    b'\n' => {
+                                        self.prev_line_start = self.line_start;
+                                        self.line_start = next + 1;
+                                        break trim_start(&self.text[self.line_start..next]);
+                                    }
+                                    b'#' => trim_trailing_sharp = true,
+                                    _ => trim_trailing_sharp = false,
+                                }
+                            } else {
+                                break trim_start(&self.text[self.line_start..]);
+                            }
+                        };
+                        // trim trailing sharp after space:
+                        // ## ... ##
+                        //        ^^
+                        let mut line = line.get(level + 1..).map(str::trim).unwrap_or_default();
+                        if trim_trailing_sharp {
+                            let mut len = line.len();
+                            while len != 0 && line.as_bytes().get(len - 1) == Some(&b'#') {
+                                len -= 1;
+                            }
+                            let tmp = &line[..len];
+                            if tmp.as_bytes().last().is_none_or(|&b| matches!(b, b' ' | b'\t')) {
+                                line = tmp.trim_end();
+                            }
+                        }
+                        heading = Some(Heading {
+                            text: line,
+                            // false positive: level is < 7: https://github.com/rust-lang/rust-clippy/issues/7486
+                            #[allow(clippy::cast_possible_truncation)]
+                            level: level as u8,
+                            style: HeadingStyle::Atx,
+                        });
+                    }
+                    b'=' | b'-' => 'block: {
+                        if self.prev_line_start == self.line_start
+                            || on_code_block.is_some()
+                            || on_comment && !is_inline_comment
+                        {
+                            break 'block;
+                        }
+                        // possible setext heading
+                        let prev_line =
+                            trim_start(&self.text[self.prev_line_start..self.line_start - 1]);
+                        let maybe_setext = match prev_line.as_bytes().first() {
+                            Some(b'#') => {
+                                let mut level = 1;
+                                while level < 7 && prev_line.as_bytes().get(level) == Some(&b'#') {
+                                    level += 1;
+                                }
+                                prev_line
+                                    .as_bytes()
+                                    .get(level)
+                                    .is_none_or(|&b| matches!(b, b' ' | b'\t'))
+                            }
+                            Some(b'>') => false, // blockquote
+                            Some(b'-') => {
+                                !matches!(prev_line.as_bytes().get(1), Some(b' ' | b'\t'))
+                            } // li
+                            Some(b' ') => !prev_line.as_bytes()[1..].starts_with(b"   "), // code
+                            prev => prev.is_some(),
+                        };
+                        if !maybe_setext {
+                            break 'block;
+                        }
+                        let Some(num_drop) = all_allow_end_spaces(line_and_rest, next_structural)
+                        else {
+                            break 'block;
+                        };
+                        // drop =/-
+                        for _ in 0..num_drop {
+                            let tmp = self.finder.next();
+                            debug_assert_eq!(self.text.as_bytes()[tmp.unwrap()], next_structural);
+                        }
+                        if let Some(next) = self.finder.next() {
+                            debug_assert_eq!(self.text.as_bytes()[next], b'\n');
+                            self.prev_line_start = self.line_start;
+                            self.line_start = next + 1;
+                        }
+                        heading = Some(Heading {
+                            text: prev_line.trim(),
+                            level: if next_structural == b'=' { 1 } else { 2 },
+                            style: HeadingStyle::Setext,
+                        });
+                    }
+                    b'`' | b'~' => 'block: {
+                        // TODO: code block inside list
+                        // possible code block
+                        if let Some(fence) = on_code_block {
+                            if let Some(rest) = line_and_rest.strip_prefix(fence) {
+                                if let Some(num_drop) = all_allow_end_spaces(rest, next_structural)
+                                {
+                                    on_code_block = None;
+                                    // drop `/~
+                                    for _ in 0..num_drop + fence.len() - 1 {
+                                        let tmp = self.finder.next();
+                                        debug_assert_eq!(
+                                            self.text.as_bytes()[tmp.unwrap()],
+                                            next_structural
+                                        );
+                                    }
+                                    if let Some(next) = self.finder.next() {
+                                        debug_assert_eq!(self.text.as_bytes()[next], b'\n');
+                                        self.prev_line_start = self.line_start;
+                                        self.line_start = next + 1;
+                                    }
+                                    continue 'outer;
+                                }
+                            }
+                        } else {
+                            if !on_comment {
+                                let mut len = 1;
+                                while line_and_rest.get(len) == Some(&next_structural) {
+                                    len += 1;
+                                }
+                                // drop `/~
+                                for _ in 1..len {
+                                    let tmp = self.finder.next();
+                                    debug_assert_eq!(
+                                        self.text.as_bytes()[tmp.unwrap()],
+                                        next_structural
+                                    );
+                                }
+                                if len >= 3 {
+                                    if next_structural == b'`' {
+                                        // find line end or `
+                                        while let Some(next) = self.finder.next() {
+                                            match self.text.as_bytes()[next] {
+                                                b'\n' => {
+                                                    self.prev_line_start = self.line_start;
+                                                    self.line_start = next + 1;
+                                                    break;
+                                                }
+                                                b'`' => break 'block,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    on_code_block = Some(&line_and_rest[..len]);
+                                }
+                            }
+                        }
+                    }
+                    b'<' => 'block: {
+                        // possible html block
+                        // https://github.github.com/gfm/#html-blocks
+                        // https://github.github.com/gfm/#raw-html
+                        if line_and_rest.len() < 3 {
+                            break 'block;
+                        }
+                        let line_and_rest = &line_and_rest[1..];
+                        if line_and_rest.starts_with(b"!--") {
+                            // <!-- any -->
+                            // drop --
+                            for _ in 0..2 {
+                                let tmp = self.finder.next();
+                                debug_assert_eq!(self.text.as_bytes()[tmp.unwrap()], b'-');
+                            }
+                            while let Some(next) = self.finder.next() {
+                                if self.text.as_bytes()[next] != b'-'
+                                    || self.text.as_bytes().get(next + 1) != Some(&b'-')
+                                {
+                                    continue;
+                                }
+                                let tmp = self.finder.next();
+                                debug_assert_eq!(self.text.as_bytes()[tmp.unwrap()], b'-');
+                                if self.text.as_bytes().get(next + 2) != Some(&b'>') {
+                                    continue;
+                                }
+                                break;
+                            }
+                        } else {
+                            let b = line_and_rest[0];
+                            // <tag_name any >
+                            // <tag_name any />
+                            // </tag_name any >
+                            // <? any ?>
+                            // <!UPPER_ASCII any >
+                            // <![CDATA[ any ]]>
+                            // tag_name is [A-Za-z][0-9A-Za-z-]+ https://github.github.com/gfm/#tag-name
+                            if b.is_ascii_alphabetic() {
+                                todo!()
+                            } else if b == b'/' && line_and_rest[1].is_ascii_alphabetic() {
+                                todo!()
+                            } else if b == b'?' {
+                                todo!()
+                            } else if b == b'!' {
+                                let b = line_and_rest[1];
+                                if b.is_ascii_uppercase() {
+                                    todo!()
+                                } else if line_and_rest[1..].starts_with(b"[CDATA[") {
+                                    let tmp = self.finder.next();
+                                    debug_assert_eq!(self.text.as_bytes()[tmp.unwrap()], b'[');
+                                    let tmp = self.finder.next();
+                                    debug_assert_eq!(self.text.as_bytes()[tmp.unwrap()], b'[');
+                                    todo!()
+                                } else {
+                                    break 'block;
+                                }
+                            } else {
+                                break 'block;
+                            }
+                        }
+                    }
+                    b'[' => {
+                        // possible link
+                        todo!();
+                    }
+                    _ => unreachable!(),
+                }
+                if let Some(heading) = heading {
+                    todo!();
+                    /*
+                    on_comment = false;
+                    if let Some(release_level) = self.level {
+                        if heading.level > release_level {
+                            // Consider sections that have lower heading levels than
+                            // release sections are part of the current section.
+                            self.lines.next();
+                            if line_end == self.lines.text.len() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if heading.level < release_level {
+                            // Ignore sections that have higher heading levels than
+                            // release sections.
+                            self.lines.next();
+                            if let Some(release_note_start) = release_note_start {
+                                return Some(self.end_release(
+                                    cur_release,
+                                    release_note_start,
+                                    line_start,
+                                ));
+                            }
+                            if line_end == self.lines.text.len() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(release_note_start) = release_note_start {
+                            return Some(self.end_release(
+                                cur_release,
+                                release_note_start,
+                                line_start,
+                            ));
+                        }
+                    }
+
+                    debug_assert!(release_note_start.is_none());
+                    let version = extract_version_from_title(heading.text, self.prefix_format).0;
+                    if !self.version_format.is_match(version) {
+                        // Ignore non-release sections that have the same heading
+                        // levels as release sections.
+                        self.lines.next();
+                        if line_end == self.lines.text.len() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    cur_release.version = version;
+                    cur_release.title = heading.text;
+                    self.level.get_or_insert(heading.level);
+
+                    self.lines.next();
+                    if heading.style == HeadingStyle::Setext {
+                        // Skip an underline after a Setext-style heading.
+                        self.lines.next();
+                    }
+                    while let Some((next, ..)) = self.lines.peek() {
+                        if next.trim_start().is_empty() {
+                            // Skip newlines after a heading.
+                            self.lines.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some((_, line_start, _)) = self.lines.peek() {
+                        release_note_start = Some(line_start);
+                    } else {
+                        break;
+                    }
+                    continue;
+                    */
+                }
+            }
+            loop {
+                let Some(next) = self.finder.next() else { break 'outer };
+                match next_structural {
+                    b'\n' => {
+                        // no more structural character in this line, continue
+                        self.prev_line_start = self.line_start;
+                        self.line_start = next + 1;
+                        continue 'outer;
+                    }
+                    b'<' => {
+                        // possible inline html block
+                        todo!();
+                    }
+                    b'[' => {
+                        // possible link
+                        todo!();
+                    }
+                    _ => {} // other structural characters are only meaningful at line start
+                }
+            }
+        }
+
+        if !cur_release.version.is_empty() {
+            if let Some(release_note_start) = release_note_start {
+                // Remove trailing newlines.
+                cur_release.notes = self.text[release_note_start..].trim_end();
+            }
+            return Some(cur_release);
+        }
+
+        None
+        /*
         // If `true`, we are in a code block (``` or ~~~).
         let mut on_code_block: Option<&[u8]> = None;
         // If `true`, we are in a comment (`<!--` and `-->`).
@@ -564,7 +941,7 @@ impl<'a> Iterator for ParseIter<'a, '_> {
                 if let Some(fence) = on_code_block {
                     if let Some(rest) = line.strip_prefix(fence) {
                         let b = fence[0];
-                        if all_allow_end_spaces(rest, b) {
+                        if all_allow_end_spaces(rest, b).is_some() {
                             on_code_block = None;
                         }
                     }
@@ -666,9 +1043,10 @@ impl<'a> Iterator for ParseIter<'a, '_> {
         }
 
         None
+        */
     }
 }
-
+/*
 struct Lines<'a> {
     text: &'a str,
     iter: memchr::Memchr<'a>,
@@ -720,7 +1098,7 @@ impl<'a> Iterator for Lines<'a> {
         Some((line, line_start, line_end))
     }
 }
-
+*/
 struct Heading<'a> {
     text: &'a str,
     level: u8,
@@ -739,6 +1117,7 @@ enum HeadingStyle {
     Setext,
 }
 
+/*
 fn heading<'a>(line: &'a str, lines: &mut Lines<'a>) -> Option<Heading<'a>> {
     match line.as_bytes().first()? {
         b'#' => {
@@ -765,7 +1144,7 @@ fn heading<'a>(line: &'a str, lines: &mut Lines<'a>) -> Option<Heading<'a>> {
     if let Some((next, ..)) = lines.peek2() {
         let next = trim_start_bytes(next.as_bytes());
         if let Some((&b @ (b'=' | b'-'), next)) = next.split_first() {
-            if all_allow_end_spaces(next, b) {
+            if all_allow_end_spaces(next, b).is_some() {
                 return Some(Heading {
                     text: line.trim_end(),
                     level: if b == b'=' { 1 } else { 2 },
@@ -777,7 +1156,7 @@ fn heading<'a>(line: &'a str, lines: &mut Lines<'a>) -> Option<Heading<'a>> {
     None
 }
 
-// TODO: handle other html blocks https://github.github.com/gfm/#html-blocks https://github.github.com/gfm/#raw-html
+// TODO: handle other html blocks
 fn handle_comment(on_comment: &mut bool, is_inline_comment: &mut bool, line: &[u8]) {
     let mut first = true;
     let mut line = Some(line);
@@ -822,7 +1201,7 @@ fn handle_comment(on_comment: &mut bool, is_inline_comment: &mut bool, line: &[u
         }
         line = l.get(pos + 2..);
     }
-}
+}*/
 
 #[inline]
 fn trim_start(s: &str) -> &str {
@@ -850,17 +1229,19 @@ fn trim_start_bytes(s: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn all_allow_end_spaces(mut s: &[u8], b: u8) -> bool {
+fn all_allow_end_spaces(mut s: &[u8], b: u8) -> Option<usize> {
+    let mut num_drop = 0;
     while let Some((&b_, s_next)) = s.split_first() {
         if b_ != b {
             break;
         }
+        num_drop += 1;
         s = s_next;
     }
     while let Some((b' ' | b'\t' | b'\r', s_next)) = s.split_first() {
         s = s_next;
     }
-    s.is_empty()
+    if s.first().is_none_or(|&b| b == b'\n') { Some(num_drop) } else { None }
 }
 
 fn extract_version_from_title<'a>(mut text: &'a str, prefix_format: &Regex) -> (&'a str, &'a str) {
