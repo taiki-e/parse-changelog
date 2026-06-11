@@ -49,7 +49,6 @@ serde = ["dep:serde_core", "indexmap/serde"]
 indexmap = "2.11.2"
 memchr = "2.4"
 regex = "1.3"
-simd-routines = { path = "../simd-routines" }
 
 lexopt = { version = "0.3", optional = true }
 serde_core = { version = "1", optional = true }
