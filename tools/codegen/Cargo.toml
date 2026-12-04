@@ -4,7 +4,7 @@ edition = "2021"
 
 [dependencies]
 fs-err = "3"
-taiki-e-test-helper = { version = "0.1", features = ["codegen"] }
+taiki-e-test-helper = { version = "0.2", features = ["codegen"] }
 
 [lints]
 workspace = true
