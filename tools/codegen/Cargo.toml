@@ -1,6 +1,6 @@
 [package]
 name = "parse-changelog-internal-codegen"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 fs-err = "3"

@@ -1,6 +1,6 @@
 [package]
 name = "bench"
-edition = "2021"
+edition = "2024"
 
 [dev-dependencies]
 parse-changelog = { path = "..", default-features = false }
