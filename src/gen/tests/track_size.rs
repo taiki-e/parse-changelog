@@ -10,13 +10,10 @@ use test_helper::write_size;
 /// Test the size of public types. This is not intended to keep a specific size and is intended to
 /// be used only as a help in optimization.
 ///
-/// Ignore non-64-bit targets due to usize/ptr size, ignore Miri/cargo-careful as we set
-/// -Z randomize-layout for them, and ignore old rustc as any::type_name output and size
-/// optimization may differ between compiler versions.
-#[cfg_attr(any(not(target_pointer_width = "64"), miri, careful), ignore)]
+/// Only run on nightly because type names and sizes can differ between compiler versions.
 #[test]
 fn track_size() {
-    if !build_context::RUSTC_NIGHTLY {
+    if test_helper::skip_track_size() {
         return;
     }
     let mut out = String::new();

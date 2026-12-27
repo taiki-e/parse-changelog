@@ -8,7 +8,7 @@ use std::{ffi::OsStr, path::Path, process::Command};
 use fs_err as fs;
 use indexmap::IndexMap;
 use serde_derive::Deserialize;
-use test_helper::cli::{ChildExt as _, CommandExt as _};
+use test_helper::cli::CommandTestExt as _;
 
 fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -37,8 +37,7 @@ fn success() {
         .assert_success()
         .stdout_eq("1.0.0 - 2020-10-13");
     parse_changelog(["-", "1.0.0"])
-        .spawn_with_stdin(include_bytes!("fixtures/pin-project.md"))
-        .assert_success()
+        .assert_success_with_input(include_bytes!("fixtures/pin-project.md"))
         .stdout_eq(
             fs::read_to_string(workspace_root().join("tests/fixtures/pin-project-1.0.0.md"))
                 .unwrap(),
@@ -113,8 +112,7 @@ fn failure() {
         .assert_failure()
         .stderr_contains("not found release note for '0.0.0' in tests/fixtures/pin-project.md");
     parse_changelog(["-", "0.0.0"])
-        .spawn_with_stdin(include_bytes!("fixtures/pin-project.md"))
-        .assert_failure()
+        .assert_failure_with_input(include_bytes!("fixtures/pin-project.md"))
         .stderr_contains("not found release note for '0.0.0' in changelog (standard input)");
 
     parse_changelog(["tests/fixtures/cargo.md", "1.50", "--prefix", "Cargo "])
@@ -122,8 +120,7 @@ fn failure() {
         .stderr_contains("not found release note for '1.50' in tests/fixtures/cargo.md");
 
     parse_changelog(["-"])
-        .spawn_with_stdin("\n")
-        .assert_failure()
+        .assert_failure_with_input("\n")
         .stderr_contains("error: no release note was found in changelog (standard input)");
 
     parse_changelog(["tests/fixtures/pin-project.md", "1.0.0", "--version-format=\\"])
@@ -134,16 +131,12 @@ fn failure() {
         .stderr_contains("error: regex parse error");
 
     parse_changelog(["-"])
-        .spawn_with_stdin("# Unreleased\n")
-        .assert_failure()
+        .assert_failure_with_input("# Unreleased\n")
         .stderr_contains("error: not found release; to get 'Unreleased' section specify release explicitly: `parse-changelog - Unreleased`");
 
-    parse_changelog(["-"])
-        .spawn_with_stdin([b'f', b'o', 0x80, b'o'])
-        .assert_failure()
-        .stderr_contains(
-            "error: failed to read from standard input: stream did not contain valid UTF-8",
-        );
+    parse_changelog(["-"]).assert_failure_with_input([b'f', b'o', 0x80, b'o']).stderr_contains(
+        "error: failed to read from standard input: stream did not contain valid UTF-8",
+    );
 }
 
 type ChangelogOwned = IndexMap<String, ReleaseOwned>;

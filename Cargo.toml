@@ -55,11 +55,10 @@ serde_core = { version = "1", optional = true }
 serde_json = { version = "1.0.144", optional = true }
 
 [dev-dependencies]
-build-context = "0.1"
 fs-err = "3"
 serde = "1"
 serde_derive = "1"
-taiki-e-test-helper = { version = "0.2", features = ["cli", "doc", "git"] }
+taiki-e-test-helper = { version = "0.4", features = ["cli", "doc", "git", "track-size"] }
 
 [lints]
 workspace = true
@@ -78,7 +77,6 @@ non_ascii_idents = "warn"
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(careful)',
 ] }
 unnameable_types = "warn"
 unreachable_pub = "warn"
