@@ -2,7 +2,6 @@ binstall
 hfuzz
 keepachangelog
 LOOPCOUNT
-setext
 thrpt
 unsuffixed
 zmij
