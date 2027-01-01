@@ -737,6 +737,9 @@ enum HeadingStyle {
 }
 
 fn heading<'a>(line: &'a str, lines: &mut Lines<'a>) -> Option<Heading<'a>> {
+    if line.trim_matches([' ', '\t', '\r']).is_empty() {
+        return None;
+    }
     if line.as_bytes().first() == Some(&b'#') {
         let mut level = 1;
         while level <= 7 && line.as_bytes().get(level) == Some(&b'#') {

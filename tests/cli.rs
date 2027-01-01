@@ -67,6 +67,15 @@ fn success() {
 }
 
 #[test]
+fn thematic_break() {
+    parse_changelog(["-", "1.2.0"])
+        .assert_success_with_input(
+            b"# Changelog\n\n## 1.2.0\n\n- First\n\n---\n\n- Second\n\n## 1.1.0\n\n- Older\n",
+        )
+        .stdout_eq("- First\n\n---\n\n- Second");
+}
+
+#[test]
 fn failure() {
     parse_changelog([] as [&str; 0])
         .assert_failure()
